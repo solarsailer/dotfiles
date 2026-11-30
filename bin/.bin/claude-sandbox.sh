@@ -66,14 +66,17 @@
 #   Changing what's mounted restarts the machine (so a --with-temp run restarts
 #   it, and so does the next run without it).
 #
-#   Trust prompt ("Adding a new directory ... Is this a directory you created or
-#   one you trust?"): Claude asks this for every --with folder on every launch,
-#   -c included, because trust given there only lasts for that Claude process.
-#   To stop it, trust /work once per machine; that covers everything mounted
-#   under it, now and later, and survives restarts, -c and --reset:
-#     claude-sandbox.sh --shell <repo>
-#     cd /work && claude      # choose "Yes, I trust this folder", then exit
-#     exit
+# TRUST PROMPT
+#   For every --with folder, on every launch (-c included), Claude asks:
+#     "Adding a new directory ... Is this a directory you created or one you trust?"
+#   Trust given there only lasts for that Claude process. Trusting /work once per
+#   machine stops it for good: it covers everything mounted under /work, now and
+#   later, and survives restarts, -c and --reset.
+#
+#     mac$     claude-sandbox.sh --shell <repo>
+#     sandbox$ cd /work && claude      # choose "Yes, I trust this folder", then /exit
+#     sandbox$ exit
+#
 #   Trust lets folders under /work configure Claude (hooks, CLAUDE.md, skills);
 #   anything that runs is still contained by the machine.
 #
@@ -125,16 +128,41 @@ set -euo pipefail
 
 die()  { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 info() { printf '\033[36m==>\033[0m %s\n' "$*" >&2; }
-usage() { sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+# Colours, only on a terminal and unless NO_COLOR is set (https://no-color.org)
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  C_B=$'\033[1m' C_D=$'\033[2m' C_R=$'\033[0m'
+  C_HEAD=$'\033[1;35m' C_CMD=$'\033[1;32m' C_FLAG=$'\033[33m' C_NOTE=$'\033[36m'
+  C_WARN=$'\033[1;31m'
+else
+  C_B="" C_D="" C_R="" C_HEAD="" C_CMD="" C_FLAG="" C_NOTE="" C_WARN=""
+fi
+
+usage() {
+  sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//' | sed -E \
+    -e "s/^(SECURITY LIMITS)(.*)/${C_WARN}\1${C_R}${C_B}\2${C_R}/" \
+    -e "s/^([A-Z][A-Z ]{3,}[A-Z])\$/${C_HEAD}\1${C_R}/" \
+    -e "s/^(Usage:|Inside the machine:)/${C_HEAD}\1${C_R}/" \
+    -e "s/^(  )([A-Z][a-z][A-Za-z ]*)\$/\1${C_B}\2${C_R}/" \
+    -e "s/^(  *)(-[a-z], )?(--[a-z-]+)/\1${C_FLAG}\2\3${C_R}/" \
+    -e "s/^(  - )([A-Z][A-Za-z ]+:)/\1${C_B}\2${C_R}/" \
+    -e "/^ +(mac|sandbox)\\$ /!s/(claude-sandbox\.sh)/${C_CMD}\1${C_R}/g" \
+    -e "s/^( +)((mac|sandbox)\\$ +)([^#]*)(#.*)?\$/\1${C_NOTE}\2${C_R}${C_CMD}\4${C_R}${C_D}\5${C_R}/"
+  exit "${1:-0}"
+}
 
 tldr() {
   local me; me="$(basename "$0")"
-  local B=$'\033[1m' D=$'\033[2m' R=$'\033[0m'
-  [ -t 1 ] || { B=""; D=""; R=""; }
-  h()  { printf '\n%s%s%s\n' "$B" "$1" "$R"; }
-  ex() { printf '  %s%s%s\n    %s\n' "$D" "$1" "$R" "$2"; }
+  h()  { printf '\n%s%s%s\n' "$C_HEAD" "$1" "$C_R"; }
+  # Colour a command line: program name green, options yellow.
+  paint() {
+    printf '%s' "$1" | sed -E \
+      -e "s/(^| )(-[A-Za-z]|--[a-z-]+)( |\$)/\1${C_FLAG}\2${C_R}\3/g" \
+      -e "s/(^| )(-[A-Za-z]|--[a-z-]+)( |\$)/\1${C_FLAG}\2${C_R}\3/g" \
+      -e "s/^([a-z][a-z.-]*|\/[a-z]+)/${C_CMD}\1${C_R}/"
+  }
+  ex() { printf '  %s%s%s\n    %s\n' "$C_D" "$1" "$C_R" "$(paint "$2")"; }
 
-  printf '%s — main examples (full help: %s --help)\n' "$me" "$me"
+  printf '%s%s%s — main examples (full help: %s --help)\n' "$C_CMD" "$me" "$C_R" "$me"
 
   h "Start and continue"
   ex "start Claude in the repo (mounted)"   "$me ~/code/myapp"
@@ -154,7 +182,9 @@ tldr() {
   ex "also mount tmp, this run only"        "$me --with-temp ~/code/tmp ~/code/myapp"
   ex "stop mounting lib"                    "$me --without lib ~/code/myapp"
   ex "stop the 'Adding a new directory' prompt: trust /work once per machine" \
-     "$me --shell ~/code/myapp   then: cd /work && claude   (trust, exit, exit)"
+     "$me --shell ~/code/myapp"
+  printf '    %ssandbox$%s %scd /work && claude%s  %s# choose "Yes, I trust this folder", then /exit%s\n' \
+     "$C_NOTE" "$C_R" "$C_CMD" "$C_R" "$C_D" "$C_R"
 
   h "Other ways to get the repo in"
   ex "copy instead of mount"                "$me --copy ~/code/myapp"
@@ -166,7 +196,7 @@ tldr() {
   ex "clean up machines whose repo was deleted or moved" "$me --prune"
   ex "remove a repo's machine for good"     "orb delete claude-myapp"
 
-  printf '\nGit: commit inside the sandbox, review and push from your Mac.\n'
+  printf '\n%sGit:%s commit inside the sandbox, review and push from your Mac.\n' "$C_B" "$C_R"
   exit 0
 }
 
