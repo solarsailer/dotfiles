@@ -12,8 +12,8 @@
 #     change; review them, and review diffs before running the repo's code
 #     (scripts, Makefiles, package.json) on your Mac.
 #   - Network: the machine can't reach your Mac or other OrbStack machines, but
-#     has full internet access. Whether other devices on your local network are
-#     reachable is not documented by OrbStack; check before relying on it.
+#     it has full internet access and can reach anything your Mac's network can,
+#     such as VPN or company servers.
 #   - Isolation: an isolated machine shares OrbStack's Linux kernel; it is not a
 #     full VM. Fine for containing mistakes, not for running hostile code.
 #   - Sudo: Claude has passwordless sudo inside the machine. The git push block
