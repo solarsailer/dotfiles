@@ -68,6 +68,16 @@
 #   Changing what's mounted restarts the machine (so a --with-temp run restarts
 #   it, and so does the next run without it).
 #
+# FEELS LIKE CLAUDE CODE ON YOUR MAC
+#   - Paste images with Ctrl+V: while a session runs, images you copy on the Mac
+#     (screenshots, images from a browser...) are passed into the machine. Only
+#     images, only the latest one, only during the session; removed at the end.
+#     Turn off with --no-clipboard. macOS may ask once to allow clipboard access.
+#   - Drag and drop files from your repo or --with folders onto the terminal:
+#     their Mac paths work inside the machine too.
+#   - Copying out of Claude (e.g. /copy) uses your terminal's clipboard support
+#     (OSC 52: Ghostty, iTerm2, kitty, WezTerm...).
+#
 # TRUST PROMPT
 #   For every --with folder, on every launch (-c included), Claude asks:
 #     "Adding a new directory ... Is this a directory you created or one you trust?"
@@ -111,6 +121,7 @@
 #       --without P|NAME  remove a permanent --with
 #       --reset           recreate the machine (conversations restored from backup)
 #       --shell           open a shell in the repo instead of claude
+#       --no-clipboard    don't pass images from the Mac clipboard (Ctrl+V)
 #       --prune           find machines whose repo no longer exists on the Mac and
 #                         offer to delete them (asks for each; no repo needed)
 #
@@ -175,6 +186,7 @@ tldr() {
   ex "pick a past conversation"             "$me -r ~/code/myapp"
   ex "no permission prompts"                "$me --yolo ~/code/myapp"
   ex "pass arguments to claude"             "$me ~/code/myapp -- -p \"run the tests\""
+  ex "paste images with Ctrl+V as usual; to turn that off"  "$me --no-clipboard ~/code/myapp"
 
   h "Login (once, shared by all sandboxes)"
   ex "simplest: log in inside any sandbox; saved to the Keychain when the session ends" \
@@ -211,6 +223,7 @@ NAME="" DISTRO="debian:trixie" MOUNT=true RESYNC=false EXPORT_DIR="" SSH_AGENT=f
 ISOLATE_NET=true YOLO=false SHELL_ONLY=false RESET=false REPO=""
 CONTINUE=false RESUME=false IMPORT_SESSIONS=false BACKUP=true
 SET_TOKEN=false SET_API_KEY=false FORGET_TOKEN=false USE_KEYCHAIN=true PRUNE=false
+CLIPBOARD=true
 ALLOW_PUSH=false MOUNT_EXPLICIT=false
 WITH_ADD=() WITH_TEMP=() WITH_DROP=()
 CLAUDE_ARGS=()
@@ -243,6 +256,7 @@ while [ $# -gt 0 ]; do
     -h|--help)         usage 0 ;;
     --tldr)            tldr ;;
     --prune)           PRUNE=true; shift ;;
+    --no-clipboard)    CLIPBOARD=false; shift ;;
     --)                shift; CLAUDE_ARGS=("$@"); break ;;
     -*)                die "unknown option: $1" ;;
     *)                 [ -z "$REPO" ] || die "only one repo allowed"; REPO="$1"; shift ;;
@@ -703,7 +717,7 @@ if $FRESH; then HAVE_MOUNTS="$PRIMARY_SPEC"
 else HAVE_MOUNTS="$(cat "$MOUNTS_FILE" 2>/dev/null || printf '%s' "$PRIMARY_SPEC")"; fi
 if [ "$WANT_MOUNTS" != "$HAVE_MOUNTS" ]; then
   $FRESH || info "Mounts changed; restarting $NAME (ends any other session running in it)"
-  orb config set "machine.$NAME.mounts" "$WANT_MOUNTS" \
+  orb config set "machine.$NAME.mounts" "$WANT_MOUNTS" >/dev/null \
     || die "could not update mounts (does your OrbStack support 'orb config set machine.*.mounts'?)"
   orb stop "$NAME" >/dev/null 2>&1 || true
   orb start "$NAME" >/dev/null
@@ -796,6 +810,48 @@ case "$1" in
   *) exit 2 ;;
 esac
 HELPER
+
+# ---------- Mac-like UX inside the machine ----------
+# 1. A read-only `xclip` that answers Claude Code's Ctrl+V image requests from the
+#    image the Mac side pushes into ~/.cache/claude-sandbox/clipboard.png.
+#    Claude Code asks `xclip -selection clipboard -o -t TARGETS`, then `-t image/png`.
+in_vm_root bash -c 'cat > /usr/local/bin/xclip && chmod 755 /usr/local/bin/xclip' <<'XCLIP'
+#!/bin/bash
+# claude-sandbox: read-only xclip serving images copied on the Mac (see claude-sandbox.sh)
+img="$HOME/.cache/claude-sandbox/clipboard.png"
+out=false target=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o|-out)                 out=true ;;
+    -t|-target)              target="${2:-}"; shift ;;
+    -selection|-sel|-d|-display) shift ;;
+  esac
+  shift
+done
+$out && [ -s "$img" ] || exit 1
+case "$target" in
+  TARGETS)   printf 'TARGETS\nimage/png\n' ;;
+  image/png) cat "$img" ;;
+  *)         exit 1 ;;
+esac
+XCLIP
+# 2. Make the Mac paths of mounted folders resolve in the machine, so files
+#    dragged onto the terminal (which types their Mac path) can be read.
+{
+  $MOUNT && printf '%s\t%s\n' "$SRC" "$WORKDIR"
+  i=0
+  while [ $i -lt ${#EXTRA_SRCS[@]} ]; do
+    printf '%s\t%s\n' "${EXTRA_SRCS[$i]}" "${EXTRA_DSTS[$i]}"; i=$((i+1))
+  done
+  true
+} | in_vm_root bash -c '
+  while IFS="	" read -r mac dst; do
+    [ -n "$mac" ] || continue
+    case "$mac" in /work|/work/*) continue ;; esac
+    if [ -L "$mac" ] || [ ! -e "$mac" ]; then
+      mkdir -p "$(dirname "$mac")" && ln -sfn "$dst" "$mac"
+    fi
+  done'
 
 # ---------- git: block push, trust the mounted repo, copy identity ----------
 # The wrapper is sent over stdin, so no quoting gymnastics.
@@ -923,12 +979,85 @@ git_exec_surface() {
 SURFACE_BEFORE="$(git_exec_surface)"
 
 info "Launching in $NAME:$WORKDIR $( $ISOLATE_NET && echo '(network isolated)')"
+# ---------- clipboard bridge (Mac -> machine, images only, this session only) ----------
+CLIP_DIR="" CLIP_PID="" CLIP_DOG=""
+start_clip_bridge() {
+  $CLIPBOARD || return 0
+  command -v osascript >/dev/null 2>&1 || return 0
+  [ -t 0 ] || return 0
+  CLIP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/claude-sandbox-clip.XXXXXX")" || return 0
+  chmod 700 "$CLIP_DIR"
+  cat > "$CLIP_DIR/watch.js" <<'JXA'
+ObjC.import('AppKit');
+function say(s) {
+  $.NSFileHandle.fileHandleWithStandardOutput
+    .writeData($(s + "\n").dataUsingEncoding($.NSUTF8StringEncoding));
+}
+function run(argv) {
+  const path = argv[0];
+  const pb = $.NSPasteboard.generalPasteboard;
+  let last = -1;
+  while (true) {
+    const count = pb.changeCount;
+    if (count !== last) {
+      last = count;
+      let data = pb.dataForType($.NSPasteboardTypePNG);
+      if (data.isNil()) {
+        const tiff = pb.dataForType($.NSPasteboardTypeTIFF);
+        if (!tiff.isNil()) {
+          const rep = $.NSBitmapImageRep.imageRepWithData(tiff);
+          if (!rep.isNil()) data = rep.representationUsingTypeProperties(4 /* PNG */, $({}));
+        }
+      }
+      say(!data.isNil() && data.writeToFileAtomically(path, true) ? "image" : "none");
+    }
+    delay(0.25);
+  }
+}
+JXA
+  ( osascript -l JavaScript "$CLIP_DIR/watch.js" "$CLIP_DIR/clip.png" 2>"$CLIP_DIR/log" \
+    | while IFS= read -r ev; do
+        case "$ev" in
+          image) orb -m "$NAME" bash -c 'umask 077; d=~/.cache/claude-sandbox; mkdir -p "$d" &&
+                   cat > "$d/clipboard.png.tmp" && mv -f "$d/clipboard.png.tmp" "$d/clipboard.png"' \
+                   < "$CLIP_DIR/clip.png" >/dev/null 2>&1 ;;
+          none)  orb -m "$NAME" bash -c 'rm -f ~/.cache/claude-sandbox/clipboard.png' \
+                   </dev/null >/dev/null 2>&1 ;;
+        esac
+      done ) &
+  CLIP_PID=$!
+  # If this script is killed outright, stop the watcher anyway.
+  ( while kill -0 $$ 2>/dev/null; do sleep 2; done; kill_tree "$CLIP_PID" ) &
+  CLIP_DOG=$!
+  disown "$CLIP_PID" "$CLIP_DOG" 2>/dev/null || true   # no "Terminated" messages
+}
+kill_tree() {   # a process and all its descendants (including an in-flight push)
+  local kids c
+  kids="$(pgrep -P "$1" 2>/dev/null || true)"
+  kill "$1" 2>/dev/null || true          # parent first, so it can't report "Terminated"
+  for c in $kids; do kill_tree "$c"; done
+}
+stop_clip_bridge() {
+  [ -n "$CLIP_PID" ] || return 0
+  kill_tree "$CLIP_DOG"; kill_tree "$CLIP_PID"
+  orb -m "$NAME" bash -c 'rm -f ~/.cache/claude-sandbox/clipboard.png' </dev/null >/dev/null 2>&1
+  if [ -s "$CLIP_DIR/log" ]; then
+    echo "note: image pasting (Ctrl+V) had a problem; details: $CLIP_DIR/log" >&2
+    echo "      (turn it off with --no-clipboard)" >&2
+  else
+    rm -rf "$CLIP_DIR"
+  fi
+  CLIP_PID=""
+}
+
 trap '' INT                      # Ctrl-C goes to claude, not this script
-trap 'backup_state; exit 143' TERM
+trap 'stop_clip_bridge; backup_state; exit 143' TERM
+start_clip_bridge
 trap - ERR     # claude's own exit code is reported by claude, not as a script error
 set +e
 orb -m "$NAME" bash -lc "$PUSH_ENV cd $Q_WORKDIR || exit 1; $CMD"
 RC=$?
+stop_clip_bridge
 SURFACE_AFTER="$(git_exec_surface)"
 if [ "$SURFACE_BEFORE" != "$SURFACE_AFTER" ]; then
   printf '\033[33mwarning:\033[0m git files that can run code on your Mac changed:\n' >&2
