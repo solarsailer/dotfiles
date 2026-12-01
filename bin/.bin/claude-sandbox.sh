@@ -21,6 +21,8 @@
 #
 # Usage:
 #   claude-sandbox.sh [options] <repo-path-or-git-url> [-- <claude args>]
+#   claude-sandbox.sh           (no arguments: list your sandboxes, pick one and
+#                                start, continue or resume it, or open a shell)
 #
 # Each repo gets its own machine (claude-<repo>), reused on every run.
 #
@@ -165,6 +167,7 @@ tldr() {
   printf '%s%s%s — main examples (full help: %s --help)\n' "$C_CMD" "$me" "$C_R" "$me"
 
   h "Start and continue"
+  ex "list your sandboxes, pick one, then start / continue / resume" "$me"
   ex "start Claude in the repo (mounted)"   "$me ~/code/myapp"
   ex "continue the last conversation"       "$me -c ~/code/myapp"
   ex "pick a past conversation"             "$me -r ~/code/myapp"
@@ -201,6 +204,7 @@ tldr() {
 }
 
 # ---------- args ----------
+ORIG_ARGC=$#
 NAME="" DISTRO="debian:trixie" MOUNT=true RESYNC=false EXPORT_DIR="" SSH_AGENT=false
 ISOLATE_NET=true YOLO=false SHELL_ONLY=false RESET=false REPO=""
 CONTINUE=false RESUME=false IMPORT_SESSIONS=false BACKUP=true
@@ -379,6 +383,133 @@ prune() {
   exit 0
 }
 $PRUNE && prune
+
+# ---------- dashboard: no arguments -> list sandboxes, pick one ----------
+file_mtime() {   # GNU stat first: BSD-style `stat -f` means something else on Linux
+  local t; t="$(stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null)"
+  case "$t" in ''|*[!0-9]*) echo 0 ;; *) echo "$t" ;; esac
+}
+rel_time() {
+  local s=$(( $(date +%s) - $1 ))
+  if   [ "$1" -eq 0 ];    then echo "never"
+  elif [ $s -lt 60 ];     then echo "just now"
+  elif [ $s -lt 3600 ];   then echo "$((s/60))m ago"
+  elif [ $s -lt 86400 ];  then echo "$((s/3600))h ago"
+  else                         echo "$((s/86400))d ago"; fi
+}
+short_path() {
+  local p="${1/#$HOME/~}"
+  [ ${#p} -gt 70 ] && p="…${p: -69}"
+  printf '%s' "$p"
+}
+default_name_for() {   # same rule as the main code: claude-<sanitized basename>
+  local b; b="$(basename "$1" .git)"
+  printf 'claude-%s' "$(printf '%s' "$b" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-\n' '-')"
+}
+dashboard() {
+  local base="$HOME/.claude-sandbox" me; me="$(basename "$0")"
+  local states=""
+  command -v orb >/dev/null 2>&1 && \
+    states=" $(orb list 2>/dev/null | awk '$1!="NAME"{printf "%s=%s ", $1, $2}')"
+
+  # Known sandboxes, most recently used first
+  local d n m f rows=""
+  for d in "$base"/*/; do
+    [ -f "$d/mode" ] || continue
+    n="$(basename "$d")"; m=0
+    for f in "$d/state.tgz" "$d/mode"; do [ -f "$f" ] && { m="$(file_mtime "$f")"; break; }; done
+    rows="$rows$m $n
+"
+  done
+  if [ -z "$rows" ]; then
+    info "No sandboxes yet."
+    echo "Start one with: $me <repo>    (examples: $me --tldr)"
+    exit 0
+  fi
+
+  local NAMES=() i=0 mode kind src st conv ok extras flags line size
+  printf '%sYour sandboxes%s\n' "$C_HEAD" "$C_R"
+  while read -r m n; do
+    [ -n "$n" ] || continue
+    d="$base/$n"; i=$((i+1)); NAMES+=("$n")
+    mode="$(cat "$d/mode")"; kind="${mode%%:*}"; src="${mode#*:}"
+    st="$(printf '%s' "$states" | tr ' ' '\n' | sed -n "s/^$n=//p")"
+    case "$st" in
+      running) st="${C_CMD}● running${C_R}" ;;
+      "")      st="${C_WARN}✗ machine deleted${C_R} ${C_D}(recreated from backup on start)${C_R}" ;;
+      *)       st="${C_D}○ $st${C_R}" ;;
+    esac
+    printf '\n %s%2d)%s %s%s%s  %s  %slast used %s%s\n' \
+      "$C_B" "$i" "$C_R" "$C_B" "${n#claude-}" "$C_R" "$st" "$C_D" "$(rel_time "$m")" "$C_R"
+
+    ok=""
+    case "$kind" in
+      mount|copy) [ -e "$src" ] || ok="  ${C_WARN}✗ repo not found (see --prune)${C_R}"
+                  src="$(short_path "$src")" ;;
+    esac
+    case "$kind" in mount) kind="mounted" ;; copy) kind="copied" ;; clone) kind="cloned" ;; esac
+    printf '     %s  %s(%s)%s%s\n' "$src" "$C_D" "$kind" "$C_R" "$ok"
+
+    line=""
+    if [ -s "$d/with" ]; then
+      extras=""
+      while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        if [ -d "$f" ]; then extras="$extras, $(basename "$f")"
+        else extras="$extras, $(basename "$f") ${C_WARN}(missing)${C_R}"; fi
+      done < "$d/with"
+      line="+ ${extras#, }"
+    fi
+    if [ -f "$d/state.tgz" ]; then
+      conv="$(tar -tzf "$d/state.tgz" 2>/dev/null | grep -cE '^\./claude/projects/[^/]+/[^/]+\.jsonl$' || true)"
+      size="$(du -h "$d/state.tgz" 2>/dev/null | cut -f1 | tr -d ' ')"
+      line="${line:+$line · }$conv conversation$([ "$conv" = 1 ] || echo s) · backup $size"
+    fi
+    flags="$(cat "$d/flags" 2>/dev/null || true)"
+    [ -n "$flags" ] && line="${line:+$line · }${C_FLAG}$flags${C_R}"
+    [ -n "$line" ] && printf '     %s%s%s\n' "$C_D" "$line" "$C_R"
+  done <<EOF
+$(printf '%s' "$rows" | sort -rn)
+EOF
+
+  # Machines from older versions of the script have no record on the Mac yet
+  local legacy=0
+  for f in $states; do
+    n="${f%%=*}"
+    case "$n" in claude-*) [ -f "$base/$n/mode" ] || legacy=$((legacy+1)) ;; esac
+  done
+  [ $legacy -gt 0 ] && printf '\n%s%d older machine(s) not listed; they appear after their next run (or %s --prune).%s\n' \
+    "$C_D" "$legacy" "$me" "$C_R"
+
+  [ -t 0 ] || exit 0
+  echo
+  local sel act
+  read -r -p "Select a sandbox [1-$i], or q to quit: " sel </dev/tty || exit 0
+  case "$sel" in q|Q|"") exit 0 ;; esac
+  case "$sel" in *[!0-9]*) die "not a number: $sel" ;; esac
+  [ "$sel" -ge 1 ] && [ "$sel" -le "$i" ] || die "no sandbox $sel"
+  n="${NAMES[$((sel-1))]}"; d="$base/$n"
+  mode="$(cat "$d/mode")"; kind="${mode%%:*}"; src="${mode#*:}"
+  case "$kind" in mount|copy) [ -e "$src" ] || die "repo $src no longer exists (clean up with --prune)" ;; esac
+
+  read -r -p "[c]ontinue last conversation, [r]esume one, [n]ew, [s]hell? [c] " act </dev/tty || exit 0
+  local args=()
+  case "$act" in
+    ""|c|C) args+=(--continue) ;;
+    r|R)    args+=(--resume) ;;
+    n|N)    ;;
+    s|S)    args+=(--shell) ;;
+    *)      die "unknown choice: $act" ;;
+  esac
+  [ "$kind" = copy ] && args+=(--copy)
+  [ "$n" = "$(default_name_for "$src")" ] || args+=(--name "$n")
+  flags="$(cat "$d/flags" 2>/dev/null || true)"
+  for f in $flags; do args+=("$f"); done
+  args+=("$src")
+  info "Running: $me ${args[*]}"
+  exec "$0" "${args[@]}"
+}
+[ "$ORIG_ARGC" -eq 0 ] && dashboard
 
 if [ -z "$REPO" ]; then
   if $SET_TOKEN || $SET_API_KEY || $FORGET_TOKEN; then exit 0; fi
@@ -759,6 +890,14 @@ else
   CMD="claude"
   [ ${#CLAUDE_ARGS[@]} -gt 0 ] && CMD="$CMD $(printf '%q ' "${CLAUDE_ARGS[@]}")"
 fi
+
+# Remember this run's options, shown and reused by the no-argument menu
+SAVED_FLAGS=""
+$YOLO        && SAVED_FLAGS="$SAVED_FLAGS --yolo"
+$ALLOW_PUSH  && SAVED_FLAGS="$SAVED_FLAGS --allow-push"
+$SSH_AGENT   && SAVED_FLAGS="$SAVED_FLAGS --ssh-agent"
+$ISOLATE_NET || SAVED_FLAGS="$SAVED_FLAGS --allow-machines"
+printf '%s\n' "${SAVED_FLAGS# }" > "$HOST_STATE_DIR/flags"
 
 PUSH_ENV=""
 $ALLOW_PUSH && PUSH_ENV="export CLAUDE_SANDBOX_ALLOW_PUSH=1;"
