@@ -127,6 +127,8 @@
 # Compatible with macOS's stock bash 3.2.
 
 set -euo pipefail
+# Never stop silently: report where an unexpected failure happened.
+trap 'printf "\033[31merror:\033[0m unexpected failure at line %s (exit %s)\n" "$LINENO" "$?" >&2' ERR
 
 die()  { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 info() { printf '\033[36m==>\033[0m %s\n' "$*" >&2; }
@@ -410,7 +412,7 @@ dashboard() {
   local base="$HOME/.claude-sandbox" me; me="$(basename "$0")"
   local states=""
   command -v orb >/dev/null 2>&1 && \
-    states=" $(orb list 2>/dev/null | awk '$1!="NAME"{printf "%s=%s ", $1, $2}')"
+    states=" $(orb list 2>/dev/null | awk '$1!="NAME"{printf "%s=%s ", $1, $2}' || true)"
 
   # Known sandboxes, most recently used first
   local d n m f rows=""
@@ -625,7 +627,7 @@ BACKUP_FILE="$HOST_STATE_DIR/state.tgz"
 
 in_vm()      { orb -m "$NAME" "$@"; }
 in_vm_root() { orb -m "$NAME" -u root "$@"; }
-vm_exists()  { orb list 2>/dev/null | awk '{print $1}' | grep -qx "$NAME"; }
+vm_exists()  { orb list 2>/dev/null | awk '{print $1}' | grep -x "$NAME" >/dev/null; }  # no -q: avoids SIGPIPE + pipefail
 
 # Claude Code names a project's session folder after its path, with every
 # non-alphanumeric character replaced by '-'.
@@ -760,8 +762,9 @@ if $FRESH && [ -s "$BACKUP_FILE" ]; then
   in_vm bash -c 'tar -xzf - -C /state' < "$BACKUP_FILE"
 fi
 
-# Migrate state from older versions of this script (stored in $HOME)
-in_vm bash -c '
+# Migrate state from older versions of this script (stored in $HOME).
+# Not on a fresh machine: there ~/.claude only holds the installer's files.
+$FRESH || in_vm bash -c '
   if [ -d ~/.claude ] && [ ! -L ~/.claude ] && [ -z "$(ls -A /state/claude)" ]; then
     cp -a ~/.claude/. /state/claude/ && echo "migrated ~/.claude -> /state/claude" >&2
     [ -f ~/.claude.json ] && cp -a ~/.claude.json /state/claude/.claude.json
@@ -911,8 +914,10 @@ git_exec_surface() {
   local d
   for d in ${SURFACE_DIRS[@]+"${SURFACE_DIRS[@]}"}; do
     [ -d "$d/.git" ] || continue
-    ( cd "$d/.git" && find config hooks info/attributes -type f 2>/dev/null \
-        -exec shasum -a 256 {} + 2>/dev/null ) | sed "s|  |  $d/.git/|"
+    # `find` fails when one of these doesn't exist (often info/attributes); with
+    # pipefail that used to abort the whole script silently, so tolerate it.
+    ( cd "$d/.git" && { find config hooks info/attributes -type f 2>/dev/null \
+        -exec shasum -a 256 {} + 2>/dev/null || true; } ) | sed "s|  |  $d/.git/|"
   done | sort -k2
 }
 SURFACE_BEFORE="$(git_exec_surface)"
@@ -920,6 +925,7 @@ SURFACE_BEFORE="$(git_exec_surface)"
 info "Launching in $NAME:$WORKDIR $( $ISOLATE_NET && echo '(network isolated)')"
 trap '' INT                      # Ctrl-C goes to claude, not this script
 trap 'backup_state; exit 143' TERM
+trap - ERR     # claude's own exit code is reported by claude, not as a script error
 set +e
 orb -m "$NAME" bash -lc "$PUSH_ENV cd $Q_WORKDIR || exit 1; $CMD"
 RC=$?
