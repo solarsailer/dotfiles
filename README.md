@@ -218,6 +218,10 @@ Go to: `Accessibility > Display > Show window title icons`.
 
 Sync your contact, then in the Contacts app, choose your contact card, click on the "Card" menu, then "Make this my card".
 
+### Reflex
+
+Install [Reflex](https://stuntsoftware.com/reflex/) to bind the media keys to Spotify only.
+
 ### Input Sources
 
 Use the alternative (and better) French keyboard in `system/Keyboard/frenumin.keylayout` and install it.
