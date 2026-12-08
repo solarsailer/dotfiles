@@ -77,6 +77,8 @@
 #     their Mac paths work inside the machine too.
 #   - Copying out of Claude (e.g. /copy) uses your terminal's clipboard support
 #     (OSC 52: Ghostty, iTerm2, kitty, WezTerm...).
+#   - Your terminal's terminfo (e.g. Ghostty's xterm-ghostty) is copied into the
+#     machine when it's missing, so colours, keys and the TUI work as on the Mac.
 #
 # TRUST PROMPT
 #   For every --with folder, on every launch (-c included), Claude asks:
@@ -852,6 +854,18 @@ XCLIP
       mkdir -p "$(dirname "$mac")" && ln -sfn "$dst" "$mac"
     fi
   done'
+
+# 3. Your terminal's terminfo entry (Ghostty: xterm-ghostty, kitty: xterm-kitty...)
+#    is usually unknown to Debian, which breaks the TUI ("unknown terminal type").
+#    Copy it from the Mac when the machine lacks it; checked on every run.
+if [ -n "${TERM:-}" ] && command -v infocmp >/dev/null 2>&1 \
+   && ! in_vm env TERM="$TERM" infocmp "$TERM" </dev/null >/dev/null 2>&1; then
+  if infocmp -x "$TERM" 2>/dev/null | in_vm_root tic -x - >/dev/null 2>&1; then
+    info "Installed terminfo for $TERM in the machine"
+  else
+    echo "note: couldn't install terminfo for $TERM; if the display looks wrong, run with TERM=xterm-256color" >&2
+  fi
+fi
 
 # ---------- git: block push, trust the mounted repo, copy identity ----------
 # The wrapper is sent over stdin, so no quoting gymnastics.
