@@ -121,6 +121,10 @@
 #       --with PATH       also mount PATH at /work/<name>, now and from now on
 #       --with-temp PATH  same, for this run only
 #       --without P|NAME  remove a permanent --with
+#       --moved           the repo folder moved (e.g. into OneDrive): point its
+#                         machine at the new location given as the repo. Keeps
+#                         conversations and installed software. The folder must
+#                         keep its name.
 #       --reset           recreate the machine (conversations restored from backup)
 #       --shell           open a shell in the repo instead of claude
 #       --no-clipboard    don't pass images from the Mac clipboard (Ctrl+V)
@@ -211,6 +215,7 @@ tldr() {
 
   h "Maintenance"
   ex "bash in the machine, in the repo"     "$me --shell ~/code/myapp"
+  ex "the repo folder moved: point its machine at the new location" "$me --moved ~/new/place/myapp"
   ex "recreate the machine (history and login kept)" "$me --reset ~/code/myapp"
   ex "clean up machines whose repo was deleted or moved" "$me --prune"
   ex "remove a repo's machine for good"     "orb delete claude-myapp"
@@ -222,6 +227,7 @@ tldr() {
 # ---------- args ----------
 ORIG_ARGC=$#
 NAME="" DISTRO="debian:trixie" MOUNT=true RESYNC=false EXPORT_DIR="" SSH_AGENT=false
+MOVED=false
 ISOLATE_NET=true YOLO=false SHELL_ONLY=false RESET=false REPO=""
 CONTINUE=false RESUME=false IMPORT_SESSIONS=false BACKUP=true
 SET_TOKEN=false SET_API_KEY=false FORGET_TOKEN=false USE_KEYCHAIN=true PRUNE=false
@@ -255,6 +261,7 @@ while [ $# -gt 0 ]; do
     --yolo)            YOLO=true; shift ;;
     --shell)           SHELL_ONLY=true; shift ;;
     --reset)           RESET=true; shift ;;
+    --moved)           MOVED=true; shift ;;
     -h|--help)         usage 0 ;;
     --tldr)            tldr ;;
     --prune)           PRUNE=true; shift ;;
@@ -546,6 +553,7 @@ if [ -d "$REPO" ]; then
   if $MOUNT; then MODE="mount:$SRC"; else MODE="copy:$SRC"; fi
 elif printf '%s' "$REPO" | grep -Eq '^(https?://|ssh://|git@)|\.git$'; then
   $MOUNT_EXPLICIT && die "--mount only works with a local path"
+  $MOVED && die "--moved only works with a local path"
   MOUNT=false
   $IMPORT_SESSIONS && die "--import-sessions only works with a local path"
   SRC="$REPO"
@@ -691,7 +699,21 @@ FRESH=false
 if vm_exists; then
   info "Reusing machine $NAME"
   PREV_MODE="$(in_vm bash -c 'cat ~/.claude-sandbox.mode 2>/dev/null' || true)"
+  if [ -n "$PREV_MODE" ] && [ "$PREV_MODE" != "$MODE" ] \
+     && $MOVED && [ "${PREV_MODE%%:*}" = "${MODE%%:*}" ]; then
+    # Same kind of repo (mount/copy), new location: just update the record.
+    # The mount itself is switched below, like any change of mounts.
+    info "Repo moved: ${PREV_MODE#*:}"
+    info "        -> ${MODE#*:}"
+    PREV_MODE="$MODE"
+  fi
   if [ -n "$PREV_MODE" ] && [ "$PREV_MODE" != "$MODE" ]; then
+    if [ "${PREV_MODE%%:*}" = "${MODE%%:*}" ] && [ "${PREV_MODE%%:*}" != clone ]; then
+      die "machine '$NAME' was set up for ${PREV_MODE#*:}
+       If the repo moved to $SRC, update the machine with:
+         $(basename "$0") --moved $(printf '%q' "$SRC")
+       (keeps conversations and installed software)."
+    fi
     case "$PREV_MODE" in
       copy:*) die "machine '$NAME' holds a *copy* of the repo, not a mount.
        Keep using it with --copy, or save its work first:
@@ -717,6 +739,7 @@ fi
 MOUNTS_FILE="$HOST_STATE_DIR/mounts"
 if $FRESH; then HAVE_MOUNTS="$PRIMARY_SPEC"
 else HAVE_MOUNTS="$(cat "$MOUNTS_FILE" 2>/dev/null || printf '%s' "$PRIMARY_SPEC")"; fi
+$MOVED && ! $FRESH && HAVE_MOUNTS="(moved)"     # always re-apply mounts after a move
 if [ "$WANT_MOUNTS" != "$HAVE_MOUNTS" ]; then
   $FRESH || info "Mounts changed; restarting $NAME (ends any other session running in it)"
   orb config set "machine.$NAME.mounts" "$WANT_MOUNTS" >/dev/null \
