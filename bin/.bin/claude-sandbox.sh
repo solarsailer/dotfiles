@@ -58,6 +58,15 @@
 #   review and push from your Mac. After each session you are warned if
 #   .git/config or .git/hooks changed, since those can run code on your Mac.
 #
+#   Fetch / pull from a private repo: --git-key gives that sandbox its own SSH
+#   key, registered on the GitHub repo as a read-only deploy key. Fetch and pull
+#   work; pushes are refused by GitHub itself. Your own keys never enter the
+#   machine. With the GitHub CLI (gh) logged in on your Mac, registering is
+#   automatic; otherwise the key is printed (and copied) for you to add under
+#   the repo's Settings > Deploy keys, "Allow write access" unticked.
+#   One key per sandbox, for its main repo. It's re-created and re-registered
+#   automatically after --reset. --no-git-key removes it.
+#
 #   Extra projects, e.g. a second git repo, mounted read/write at /work/<name>.
 #   Claude starts in the main repo and is given access to them (--add-dir);
 #   the same git rules apply.
@@ -135,6 +144,8 @@
 #       --yolo            run claude with --dangerously-skip-permissions
 #       --allow-push      don't block `git push` (still needs credentials)
 #       --ssh-agent       forward your SSH agent (for private git@ clones)
+#       --git-key         read-only deploy key so this sandbox can fetch/pull
+#       --no-git-key      remove that key (from GitHub too, with gh)
 #       --allow-machines  allow reaching other machines and your Mac's IPs
 #       --tldr            show the main examples
 #   -h, --help
@@ -192,6 +203,7 @@ tldr() {
   ex "pick a past conversation"             "$me -r ~/code/myapp"
   ex "no permission prompts"                "$me --yolo ~/code/myapp"
   ex "pass arguments to claude"             "$me ~/code/myapp -- -p \"run the tests\""
+  ex "let this sandbox fetch/pull a private repo (read-only key)" "$me --git-key ~/code/myapp"
   ex "paste images with Ctrl+V as usual; to turn that off"  "$me --no-clipboard ~/code/myapp"
 
   h "Login (once, shared by all sandboxes)"
@@ -232,7 +244,7 @@ ISOLATE_NET=true YOLO=false SHELL_ONLY=false RESET=false REPO=""
 CONTINUE=false RESUME=false IMPORT_SESSIONS=false BACKUP=true
 SET_TOKEN=false SET_API_KEY=false FORGET_TOKEN=false USE_KEYCHAIN=true PRUNE=false
 CLIPBOARD=true
-ALLOW_PUSH=false MOUNT_EXPLICIT=false
+ALLOW_PUSH=false MOUNT_EXPLICIT=false GIT_KEY=false NO_GIT_KEY=false
 WITH_ADD=() WITH_TEMP=() WITH_DROP=()
 CLAUDE_ARGS=()
 
@@ -251,6 +263,8 @@ while [ $# -gt 0 ]; do
     --mount)           MOUNT=true; MOUNT_EXPLICIT=true; shift ;;   # default; kept for compatibility
     --copy)            MOUNT=false; shift ;;
     --allow-push)      ALLOW_PUSH=true; shift ;;
+    --git-key)         GIT_KEY=true; shift ;;
+    --no-git-key)      NO_GIT_KEY=true; shift ;;
     --with)            WITH_ADD+=("${2:?--with needs a path}"); shift 2 ;;
     --with-temp)       WITH_TEMP+=("${2:?--with-temp needs a path}"); shift 2 ;;
     --without)         WITH_DROP+=("${2:?--without needs a path or name}"); shift 2 ;;
@@ -492,6 +506,7 @@ dashboard() {
     fi
     flags="$(cat "$d/flags" 2>/dev/null || true)"
     [ -n "$flags" ] && line="${line:+$line · }${C_FLAG}$flags${C_R}"
+    [ -f "$d/git-key" ] && line="${line:+$line · }fetch key"
     [ -n "$line" ] && printf '     %s%s%s\n' "$C_D" "$line" "$C_R"
   done <<EOF
 $(printf '%s' "$rows" | sort -rn)
@@ -661,7 +676,7 @@ backup_state() {
   sync_login_out
   $BACKUP || return 0
   vm_exists || return 0
-  local excl="--exclude=./env"
+  local excl="--exclude=./env --exclude=./ssh/deploy_key --exclude=./ssh/deploy_key.pub"
   share_login && excl="$excl --exclude=./claude/.credentials.json"
   mkdir -p "$HOST_STATE_DIR"; chmod 700 "$HOST_STATE_DIR"
   local tmp="$BACKUP_FILE.tmp"
@@ -917,6 +932,96 @@ GIT_NAME="$(git config --global --get user.name 2>/dev/null || true)"
 GIT_EMAIL="$(git config --global --get user.email 2>/dev/null || true)"
 [ -n "$GIT_NAME" ]  && in_vm /usr/bin/git config --global user.name "$GIT_NAME"
 [ -n "$GIT_EMAIL" ] && in_vm /usr/bin/git config --global user.email "$GIT_EMAIL"
+
+# ---------- read-only git key (--git-key): fetch/pull without your own keys ----------
+# A per-sandbox SSH key, registered on the GitHub repo as a read-only deploy key.
+# The private key stays in the machine (/state/ssh) and is left out of the Mac
+# backup; the Mac only remembers that this sandbox uses one, so after --reset a
+# new key is created and registered in place of the old one.
+GITKEY_MARK="$HOST_STATE_DIR/git-key"
+KEY_TITLE="claude-sandbox $NAME (read-only)"
+gh_slug() {   # owner/repo from a github.com remote URL, or nothing
+  printf '%s\n' "${1%/}" \
+    | sed -nE 's#^(git@github\.com:|ssh://git@github\.com/|https://github\.com/)([^/]+/[^/]+)$#\2#p' \
+    | sed -E 's#(\.git)?/?$##'
+}
+have_gh() { command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; }
+gh_remove_key() {   # remove keys with our title from the repo
+  local id
+  for id in $(gh repo deploy-key list --repo "$1" --json id,title \
+                --jq ".[] | select(.title==\"$KEY_TITLE\") | .id" 2>/dev/null); do
+    gh repo deploy-key delete "$id" --repo "$1" >/dev/null 2>&1 || true
+  done
+}
+REMOTE_URL=""
+case "$MODE" in
+  clone:*) REMOTE_URL="$SRC" ;;
+  *)       REMOTE_URL="$(git -C "$SRC" remote get-url origin 2>/dev/null || true)" ;;
+esac
+SLUG="$(gh_slug "$REMOTE_URL")"
+[ -n "$SLUG" ] || SLUG="$(cat "$GITKEY_MARK" 2>/dev/null || true)"
+
+if $NO_GIT_KEY; then
+  if [ -f "$GITKEY_MARK" ] || $GIT_KEY; then
+    if [ -n "$SLUG" ] && have_gh; then
+      gh_remove_key "$SLUG"; info "Removed the deploy key from github.com/$SLUG"
+    elif [ -n "$SLUG" ]; then
+      echo "Remove \"$KEY_TITLE\" at https://github.com/$SLUG/settings/keys" >&2
+    fi
+  fi
+  in_vm bash -c 'rm -f /state/ssh/deploy_key /state/ssh/deploy_key.pub
+                 git config --global --unset core.sshCommand; true'
+  [ -n "$SLUG" ] && in_vm /usr/bin/git config --global --unset "url.git@github.com:$SLUG.insteadOf" 2>/dev/null
+  rm -f "$GITKEY_MARK"; GIT_KEY=false
+  info "This sandbox can no longer fetch with its own key."
+fi
+
+if $GIT_KEY || [ -f "$GITKEY_MARK" ]; then
+  [ -n "$REMOTE_URL" ] || echo "note: no 'origin' remote found; the key is created, register it yourself" >&2
+  in_vm_root bash -c 'command -v ssh-keygen >/dev/null || {
+    export DEBIAN_FRONTEND=noninteractive; apt-get install -y -qq openssh-client >/dev/null; }'
+  NEW_KEY=false
+  if ! in_vm test -s /state/ssh/deploy_key; then
+    in_vm bash -c 'mkdir -p /state/ssh && chmod 700 /state/ssh &&
+      ssh-keygen -q -t ed25519 -N "" -C "$1" -f /state/ssh/deploy_key' _ "$KEY_TITLE"
+    NEW_KEY=true
+  fi
+  # Every git SSH operation in the machine uses this key (machine-wide git config,
+  # re-applied each run; the repo's own .git/config is untouched).
+  in_vm /usr/bin/git config --global core.sshCommand \
+    "ssh -i /state/ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/state/ssh/known_hosts"
+  # An https:// GitHub remote for this repo goes over SSH inside the machine only.
+  [ -n "$SLUG" ] && in_vm /usr/bin/git config --global \
+    "url.git@github.com:$SLUG.insteadOf" "https://github.com/$SLUG"
+
+  if $NEW_KEY || $GIT_KEY; then
+    PUB="$(in_vm cat /state/ssh/deploy_key.pub)"
+    REGISTERED=false
+    if [ -n "$SLUG" ] && have_gh; then
+      gh_remove_key "$SLUG"        # replaces the key of a previous --reset
+      tmp="$(mktemp)"; printf '%s\n' "$PUB" > "$tmp"
+      if gh repo deploy-key add "$tmp" --repo "$SLUG" --title "$KEY_TITLE" >/dev/null 2>&1; then
+        info "Read-only deploy key registered on github.com/$SLUG"; REGISTERED=true
+      else
+        echo "warning: couldn't register the key on $SLUG (deploy keys need admin rights on the repo)" >&2
+      fi
+      rm -f "$tmp"
+    fi
+    if ! $REGISTERED; then
+      printf '%sAdd this key to the repo as a deploy key, "Allow write access" unticked:%s\n  %s\n' \
+        "$C_B" "$C_R" "$PUB" >&2
+      if [ -n "$SLUG" ]; then
+        echo "  https://github.com/$SLUG/settings/keys/new" >&2
+        command -v gh >/dev/null 2>&1 || echo "  (with the GitHub CLI 'gh' logged in, this is automatic)" >&2
+      else
+        echo "  (GitLab and others: the repo's Settings > Repository > Deploy keys)" >&2
+      fi
+      command -v pbcopy >/dev/null 2>&1 && printf '%s' "$PUB" | pbcopy \
+        && echo "  The key is on your clipboard." >&2
+    fi
+  fi
+  printf '%s\n' "${SLUG:-$REMOTE_URL}" > "$GITKEY_MARK"
+fi
 
 # ---------- get the repo into the machine ----------
 case "$MODE" in
