@@ -18,6 +18,10 @@
 #     full VM. Fine for containing mistakes, not for running hostile code.
 #   - Sudo: Claude has passwordless sudo inside the machine. The git push block
 #     is a guard rail, not a lock (the machine has no git credentials anyway).
+#   - Docker: Docker's engine can't start containers in an isolated machine (its
+#     runtime needs a kernel feature the isolation blocks). Rootless Podman works,
+#     with the usual docker commands; each sandbox's Claude is told how to set it
+#     up, in a note the script keeps in /state/claude/CLAUDE.md.
 #
 # Usage:
 #   claude-sandbox.sh [options] <repo-path-or-git-url> [-- <claude args>]
@@ -904,6 +908,36 @@ if [ -n "${TERM:-}" ] && command -v infocmp >/dev/null 2>&1 \
     echo "note: couldn't install terminfo for $TERM; if the display looks wrong, run with TERM=xterm-256color" >&2
   fi
 fi
+
+# 4. Notes for Claude about this sandbox, in its user-level CLAUDE.md (kept in
+#    /state, so it survives --reset). Only the block between the markers is
+#    managed; anything else in that file is left alone. Rewritten on every run.
+in_vm bash -c '
+  f=/state/claude/CLAUDE.md; note="$(cat)"
+  touch "$f"
+  perl -0777 -i -pe "s/\n*<!-- claude-sandbox: begin.*?<!-- claude-sandbox: end -->\n*/\n/s; s/\A\n+//" "$f"
+  { [ -s "$f" ] && printf "\n"; printf "%s\n" "$note"; } >> "$f"' <<'NOTE'
+<!-- claude-sandbox: begin (managed by claude-sandbox.sh; edits inside this block are overwritten) -->
+## Sandbox notes
+
+You are running in an OrbStack isolated Linux machine (Debian).
+
+- Containers: Docker's engine (docker.io) cannot start containers here, because
+  its runtime (runc) needs a kernel feature the isolation blocks. Do not install
+  docker.io. Use rootless Podman, which provides the usual docker commands:
+
+      sudo apt-get install -y podman podman-docker podman-compose
+      sudo touch /etc/containers/nodocker
+      echo 'unqualified-search-registries = ["docker.io"]' \
+        | sudo tee /etc/containers/registries.conf.d/docker-hub.conf
+
+  Then run `docker ...` and `docker compose ...` as usual, without sudo.
+- Containers can't publish ports below 1024; use 8080 rather than 80, for example.
+- Tools that talk to the Docker API directly (Testcontainers, Docker SDKs) need
+  Podman's socket: `systemctl --user enable --now podman.socket`, then
+  `export DOCKER_HOST=unix://$XDG_RUNTIME_DIR/podman/podman.sock`.
+<!-- claude-sandbox: end -->
+NOTE
 
 # ---------- git: block push, trust the mounted repo, copy identity ----------
 # The wrapper is sent over stdin, so no quoting gymnastics.
