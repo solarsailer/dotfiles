@@ -92,6 +92,8 @@
 #     (OSC 52: Ghostty, iTerm2, kitty, WezTerm...).
 #   - Your terminal's terminfo (e.g. Ghostty's xterm-ghostty) is copied into the
 #     machine when it's missing, so colours, keys and the TUI work as on the Mac.
+#   - Status line: [model] folder | context used, from /state/claude/statusline.sh
+#     (your edits there are kept; delete it to get the default back).
 #
 # TRUST PROMPT
 #   For every --with folder, on every launch (-c included), Claude asks:
@@ -785,7 +787,7 @@ if ! in_vm bash -c 'test -f ~/.claude-sandbox.provisioned' 2>/dev/null; then
     command -v apt-get >/dev/null || { echo "only apt-based distros are supported" >&2; exit 1; }
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
-    apt-get install -y -qq git curl ca-certificates ripgrep build-essential perl rsync >/dev/null'
+    apt-get install -y -qq git curl ca-certificates ripgrep build-essential perl rsync jq >/dev/null'
 
   info "Installing Claude Code (native installer)"
   in_vm bash -c '
@@ -799,7 +801,7 @@ fi
 # Packages added to the defaults after a machine was created: install if missing.
 in_vm_root bash -c '
   missing=""
-  for p in rsync; do command -v "$p" >/dev/null || missing="$missing $p"; done
+  for p in rsync jq; do command -v "$p" >/dev/null || missing="$missing $p"; done
   [ -z "$missing" ] && exit 0
   echo "==> Installing$missing" >&2
   export DEBIAN_FRONTEND=noninteractive
@@ -931,8 +933,18 @@ in_vm bash -c '
 <!-- claude-sandbox: begin (managed by claude-sandbox.sh; edits inside this block are overwritten) -->
 ## Sandbox notes
 
-You are running in an OrbStack isolated Linux machine (Debian).
+You are running in an OrbStack isolated Linux machine (Debian) that the user set
+up as a disposable sandbox for the projects mounted under /work. It is cut off
+from the user's Mac and their other files, and you have passwordless sudo.
 
+- Setting up the environment is expected here, without asking first: install
+  the system packages (apt), language runtimes, tools and dependencies the
+  project needs to build, run or test, including those its README or docs ask
+  for. If a package isn't in Debian, use the project's documented method or the
+  tool's official installer. Mention what you installed in your reply.
+- Still ask before anything that sends the user's code, data or credentials to
+  a third-party service, or that changes .git/config or .git/hooks (they run
+  on the user's Mac).
 - Containers: Docker's engine (docker.io) cannot start containers here, because
   its runtime (runc) needs a kernel feature the isolation blocks. Do not install
   docker.io. Use rootless Podman, which provides the usual docker commands:
@@ -949,6 +961,37 @@ You are running in an OrbStack isolated Linux machine (Debian).
   `export DOCKER_HOST=unix://$XDG_RUNTIME_DIR/podman/podman.sock`.
 <!-- claude-sandbox: end -->
 NOTE
+
+# 5. Claude's status line: [model] folder | context used. The script lives in
+#    /state/claude (survives --reset) and is only written when missing, so edits
+#    to it are kept. It's only registered in settings.json when no other status
+#    line is configured there.
+in_vm bash -c 'f=/state/claude/statusline.sh; [ -e "$f" ] && { cat >/dev/null; exit 0; }
+  umask 022; cat > "$f" && chmod 755 "$f"' <<'STATUSLINE'
+#!/bin/bash
+
+# Read JSON data that Claude Code sends to stdin.
+input=$(cat)
+
+# Extract data.
+MODEL=$(echo "$input" | jq -r '.model.display_name')
+DIR=$(echo "$input" | jq -r '.workspace.current_dir')
+
+# The "// 0" provides a fallback if the field is null.
+PCT=$(echo "$input" | jq -r '.context_window.used_percentage // 0' | cut -d. -f1)
+
+# Output the status line.
+# Use ${DIR##*/} instead of $DIR to extracts just the folder name.
+echo "[$MODEL] 📁 $DIR | ${PCT}% context"
+STATUSLINE
+in_vm bash -c '
+  f=/state/claude/settings.json; cmd=/state/claude/statusline.sh
+  [ -s "$f" ] || echo "{}" > "$f"
+  cur="$(jq -r ".statusLine.command // empty" "$f" 2>/dev/null)" || exit 0   # unreadable JSON: leave it
+  [ -z "$cur" ] || [ "$cur" = "$cmd" ] || exit 0                            # user set their own
+  [ "$cur" = "$cmd" ] && exit 0
+  jq --arg c "$cmd" ".statusLine = {type: \"command\", command: \$c}" "$f" > "$f.tmp" && mv -f "$f.tmp" "$f"' \
+  || echo "note: couldn't set up the status line" >&2
 
 # ---------- git: block push, trust the mounted repo, copy identity ----------
 # The wrapper is sent over stdin, so no quoting gymnastics.
