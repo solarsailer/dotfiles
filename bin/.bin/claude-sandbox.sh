@@ -785,7 +785,7 @@ if ! in_vm bash -c 'test -f ~/.claude-sandbox.provisioned' 2>/dev/null; then
     command -v apt-get >/dev/null || { echo "only apt-based distros are supported" >&2; exit 1; }
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
-    apt-get install -y -qq git curl ca-certificates ripgrep build-essential perl >/dev/null'
+    apt-get install -y -qq git curl ca-certificates ripgrep build-essential perl rsync >/dev/null'
 
   info "Installing Claude Code (native installer)"
   in_vm bash -c '
@@ -795,6 +795,17 @@ if ! in_vm bash -c 'test -f ~/.claude-sandbox.provisioned' 2>/dev/null; then
       || echo '\''export PATH="$HOME/.local/bin:$PATH"'\'' >> ~/.profile
     touch ~/.claude-sandbox.provisioned'
 fi
+
+# Packages added to the defaults after a machine was created: install if missing.
+in_vm_root bash -c '
+  missing=""
+  for p in rsync; do command -v "$p" >/dev/null || missing="$missing $p"; done
+  [ -z "$missing" ] && exit 0
+  echo "==> Installing$missing" >&2
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get install -y -qq $missing >/dev/null 2>&1 \
+    || { apt-get update -qq && apt-get install -y -qq $missing >/dev/null; }' \
+  || echo "note: couldn't install a default package; the session still starts" >&2
 
 # ---------- persistent state layout (every run; idempotent) ----------
 in_vm_root bash -c "
