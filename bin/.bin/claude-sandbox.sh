@@ -304,7 +304,7 @@ kc_set() {
   # -w as the LAST option makes `security` prompt for the secret itself,
   # so it is never passed as an argument (invisible to ps and shell history).
   security add-generic-password -U -s "$KC_SERVICE" -a "$1" \
-    -l "claude-sandbox $1" -j "Used by claude-sandbox" -w
+    -l "claude-sandbox $1" -j "Used by claude-sandbox.sh" -w
   local v; v="$(kc_get "$1")" || die "could not read $1 back from the Keychain"
   case "$v" in
     *[[:space:]]*) die "stored value contains whitespace; run the command again" ;;
@@ -817,7 +817,8 @@ in_vm_root bash -c "
   chown $VM_USER:$VM_USER /work
   chown -R $VM_USER:$VM_USER /state
   chmod 700 /state
-  cat > /etc/profile.d/claude-sandbox <<'EOF'
+  rm -f /etc/profile.d/claude-sandbox   # misnamed copy from an earlier version: never loaded
+  cat > /etc/profile.d/claude-sandbox.sh <<'EOF'
 export CLAUDE_CONFIG_DIR=/state/claude
 export HISTFILE=/state/bash_history HISTSIZE=100000 HISTFILESIZE=100000 HISTCONTROL=ignoredups
 if [ -n \"\$BASH_VERSION\" ]; then
@@ -833,12 +834,47 @@ if $FRESH && [ -s "$BACKUP_FILE" ]; then
   in_vm bash -c 'tar -xzf - -C /state' < "$BACKUP_FILE"
 fi
 
-# Migrate state from older versions of this script (stored in $HOME).
-# Not on a fresh machine: there ~/.claude only holds the installer's files.
-$FRESH || in_vm bash -c '
-  if [ -d ~/.claude ] && [ ! -L ~/.claude ] && [ -z "$(ls -A /state/claude)" ]; then
-    cp -a ~/.claude/. /state/claude/ && echo "migrated ~/.claude -> /state/claude" >&2
-    [ -f ~/.claude.json ] && cp -a ~/.claude.json /state/claude/.claude.json
+# Claude's config lives in /state/claude (CLAUDE_CONFIG_DIR). Anything Claude
+# wrote to ~/.claude while that variable wasn't set (older versions of this
+# script, or a shell that didn't load it) is merged in without losing anything,
+# then ~/.claude points to /state/claude so both paths are the same folder.
+in_vm bash -c '
+  s=/state/claude
+  expiry() { tr -d "\n" < "$1" | sed -n "s/.*\"expiresAt\"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p"; }
+  if [ -d ~/.claude ] && [ ! -L ~/.claude ]; then
+    if [ -n "$(ls -A ~/.claude)" ]; then
+      h=~/.claude
+      # Login: keep whichever expires last.
+      if [ -s "$h/.credentials.json" ] && { [ ! -s "$s/.credentials.json" ] ||
+           [ "$(expiry "$h/.credentials.json")" -gt "$(expiry "$s/.credentials.json")" ] 2>/dev/null; }; then
+        cp -a "$h/.credentials.json" "$s/.credentials.json"
+      fi
+      # Settings: both kept; values already in /state win.
+      if [ -s "$h/settings.json" ] && [ -s "$s/settings.json" ]; then
+        jq -s ".[0] * .[1]" "$h/settings.json" "$s/settings.json" > "$s/settings.json.tmp" 2>/dev/null \
+          && mv -f "$s/settings.json.tmp" "$s/settings.json"
+      fi
+      # Instructions: your own text stays above the managed note.
+      if [ -s "$h/CLAUDE.md" ] && ! grep -q "claude-sandbox: begin" "$h/CLAUDE.md"; then
+        if [ -s "$s/CLAUDE.md" ]; then
+          { cat "$h/CLAUDE.md"; echo; cat "$s/CLAUDE.md"; } > "$s/CLAUDE.md.tmp" && mv -f "$s/CLAUDE.md.tmp" "$s/CLAUDE.md"
+        else cp -a "$h/CLAUDE.md" "$s/CLAUDE.md"; fi
+      fi
+      # Prompt history: add the lines missing from /state.
+      if [ -s "$h/history.jsonl" ] && [ -s "$s/history.jsonl" ]; then
+        grep -vxFf "$s/history.jsonl" "$h/history.jsonl" >> "$s/history.jsonl" || true
+      fi
+      # Everything else (conversations...): copied, nothing overwritten.
+      cp -a --update=none "$h/." "$s/" 2>/dev/null || cp -an "$h/." "$s/" 2>/dev/null
+      echo "==> Moved Claude data from ~/.claude into /state/claude" >&2
+    fi
+    mv ~/.claude ~/.claude.moved-"$(date +%Y%m%d-%H%M%S)"
+  fi
+  [ -e ~/.claude ] || ln -s "$s" ~/.claude
+  if [ -f ~/.claude.json ] && [ ! -L ~/.claude.json ]; then
+    { [ ! -e "$s/.claude.json" ] || [ ~/.claude.json -nt "$s/.claude.json" ]; } \
+      && cp -a ~/.claude.json "$s/.claude.json"
+    mv ~/.claude.json ~/.claude.json.moved
   fi
   if [ -f ~/.claude-sandbox.env ]; then mv ~/.claude-sandbox.env /state/env; chmod 600 /state/env; fi
   if [ -s ~/.bash_history ] && [ ! -s /state/bash_history ]; then cp ~/.bash_history /state/bash_history; fi
