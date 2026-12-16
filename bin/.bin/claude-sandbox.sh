@@ -92,8 +92,10 @@
 #     (OSC 52: Ghostty, iTerm2, kitty, WezTerm...).
 #   - Your terminal's terminfo (e.g. Ghostty's xterm-ghostty) is copied into the
 #     machine when it's missing, so colours, keys and the TUI work as on the Mac.
-#   - Status line: [model] folder | context used, from /state/claude/statusline.sh
-#     (your edits there are kept; delete it to get the default back).
+#   - Status line: the one from your Mac's Claude settings, copied on every
+#     launch along with the files it uses from ~/.claude. It needs the folder to
+#     be trusted (see TRUST PROMPT), and the tools it calls installed in the
+#     machine (jq is).
 #
 # TRUST PROMPT
 #   For every --with folder, on every launch (-c included), Claude asks:
@@ -787,7 +789,7 @@ if ! in_vm bash -c 'test -f ~/.claude-sandbox.provisioned' 2>/dev/null; then
     command -v apt-get >/dev/null || { echo "only apt-based distros are supported" >&2; exit 1; }
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
-    apt-get install -y -qq git curl ca-certificates ripgrep build-essential perl rsync jq >/dev/null'
+    apt-get install -y -qq git curl ca-certificates ripgrep build-essential perl rsync jq gh >/dev/null'
 
   info "Installing Claude Code (native installer)"
   in_vm bash -c '
@@ -801,7 +803,7 @@ fi
 # Packages added to the defaults after a machine was created: install if missing.
 in_vm_root bash -c '
   missing=""
-  for p in rsync jq; do command -v "$p" >/dev/null || missing="$missing $p"; done
+  for p in rsync jq gh; do command -v "$p" >/dev/null || missing="$missing $p"; done
   [ -z "$missing" ] && exit 0
   echo "==> Installing$missing" >&2
   export DEBIAN_FRONTEND=noninteractive
@@ -998,36 +1000,73 @@ from the user's Mac and their other files, and you have passwordless sudo.
 <!-- claude-sandbox: end -->
 NOTE
 
-# 5. Claude's status line: [model] folder | context used. The script lives in
-#    /state/claude (survives --reset) and is only written when missing, so edits
-#    to it are kept. It's only registered in settings.json when no other status
-#    line is configured there.
-in_vm bash -c 'f=/state/claude/statusline.sh; [ -e "$f" ] && { cat >/dev/null; exit 0; }
-  umask 022; cat > "$f" && chmod 755 "$f"' <<'STATUSLINE'
-#!/bin/bash
-
-# Read JSON data that Claude Code sends to stdin.
-input=$(cat)
-
-# Extract data.
-MODEL=$(echo "$input" | jq -r '.model.display_name')
-DIR=$(echo "$input" | jq -r '.workspace.current_dir')
-
-# The "// 0" provides a fallback if the field is null.
-PCT=$(echo "$input" | jq -r '.context_window.used_percentage // 0' | cut -d. -f1)
-
-# Output the status line.
-# Use ${DIR##*/} instead of $DIR to extracts just the folder name.
-echo "[$MODEL] 📁 $DIR | ${PCT}% context"
-STATUSLINE
-in_vm bash -c '
-  f=/state/claude/settings.json; cmd=/state/claude/statusline.sh
-  [ -s "$f" ] || echo "{}" > "$f"
-  cur="$(jq -r ".statusLine.command // empty" "$f" 2>/dev/null)" || exit 0   # unreadable JSON: leave it
-  [ -z "$cur" ] || [ "$cur" = "$cmd" ] || exit 0                            # user set their own
-  [ "$cur" = "$cmd" ] && exit 0
-  jq --arg c "$cmd" ".statusLine = {type: \"command\", command: \$c}" "$f" > "$f.tmp" && mv -f "$f.tmp" "$f"' \
-  || echo "note: couldn't set up the status line" >&2
+# 5. Claude's status line, copied from your Mac's Claude settings on every
+#    launch, whatever its kind. Files it uses from your Mac's Claude folder
+#    (e.g. ~/.claude/statusline.sh) are copied to /state/claude and its paths
+#    rewritten. Only the statusLine block leaves the Mac, never the rest of your
+#    settings. A status line you set inside a sandbox yourself is left alone.
+MAC_CFG="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+MAC_CFG="${MAC_CFG%/}"
+mac_settings_get() {   # $1 = jq path (.statusLine, .statusLine.command), $2 = plutil keypath
+  local f="$MAC_CFG/settings.json"
+  [ -s "$f" ] || return 0
+  if command -v jq >/dev/null 2>&1; then
+    jq -c "$1 // empty" "$f" 2>/dev/null | sed -n '1p' || true
+  elif command -v plutil >/dev/null 2>&1; then
+    plutil -extract "$2" json -o - "$f" 2>/dev/null || true
+  fi
+}
+SL_JSON="$(mac_settings_get .statusLine statusLine)"
+if [ -n "$SL_JSON" ]; then
+  SL_CMD="$(printf '%s' "$SL_JSON" | in_vm jq -r '.command // empty' 2>/dev/null || true)"
+  SL_MAP=()        # pairs: text in the command -> path in the machine
+  SL_COPY=()       # items to copy, relative to the Mac's Claude folder
+  set -f
+  for tok in $SL_CMD; do
+    tok="${tok#[\"\']}"; tok="${tok%[\"\']}"
+    case "$tok" in
+      "~/"*)       p="$HOME/${tok#\~/}" ;;
+      '$HOME/'*)   p="$HOME/${tok#\$HOME/}" ;;
+      '${HOME}/'*) p="$HOME/${tok#\$\{HOME\}/}" ;;
+      /*)          p="$tok" ;;
+      *)           continue ;;
+    esac
+    [ -e "$p" ] || continue
+    case "$p" in
+      "$MAC_CFG"/*)
+        rel="${p#"$MAC_CFG"/}"
+        top="${rel%%/*}"     # a script in a subfolder brings its whole folder
+        SL_COPY+=("$top"); SL_MAP+=("$tok" "/state/claude/$rel") ;;
+      *) echo "note: your status line uses $p, outside $MAC_CFG; it isn't copied into the sandbox" >&2 ;;
+    esac
+  done
+  set +f
+  if [ ${#SL_COPY[@]} -gt 0 ]; then
+    # -h: copy what symlinks point to (e.g. a status line kept in a dotfiles repo)
+    COPYFILE_DISABLE=1 tar -h -C "$MAC_CFG" -cf - "${SL_COPY[@]}" 2>/dev/null \
+      | in_vm tar -xf - -C /state/claude 2>/dev/null \
+      || echo "note: couldn't copy your status line files into the sandbox" >&2
+  fi
+  printf '%s' "$SL_JSON" | in_vm bash -c '
+    f=/state/claude/settings.json; last=/state/claude/.statusline-from-mac
+    new="$(jq -c . 2>/dev/null)" || exit 0
+    while [ $# -ge 2 ]; do
+      new="$(printf "%s" "$new" | jq -c --arg a "$1" --arg b "$2" \
+        "if .command then .command |= (split(\$a) | join(\$b)) else . end")"; shift 2
+    done
+    [ -s "$f" ] || echo "{}" > "$f"
+    cur="$(jq -c ".statusLine // empty" "$f" 2>/dev/null)" || exit 0
+    prev="$(cat "$last" 2>/dev/null)"
+    old_default="{\"type\":\"command\",\"command\":\"/state/claude/statusline.sh\"}"
+    # Ours to update: none yet, the one we copied last time, or the old default.
+    if [ -z "$cur" ] || [ "$cur" = "$prev" ] || [ "$cur" = "$old_default" ]; then
+      if [ "$cur" != "$new" ]; then
+        jq --argjson s "$new" ".statusLine = \$s" "$f" > "$f.tmp" && mv -f "$f.tmp" "$f"
+      fi
+      printf "%s" "$new" > "$last"
+    fi' _ ${SL_MAP[@]+"${SL_MAP[@]}"} \
+    || echo "note: couldn't set up the status line" >&2
+fi
 
 # ---------- git: block push, trust the mounted repo, copy identity ----------
 # The wrapper is sent over stdin, so no quoting gymnastics.
